@@ -1,4 +1,4 @@
-name: Build Chess Overlay APK
+name: Build Chess Overlay APK (Neo)
 
 on:
   push:
@@ -24,22 +24,18 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Install Python ML deps & rsvg
+      - name: Install Python ML deps
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq librsvg2-bin
           pip install -q --no-cache-dir numpy pillow onnx onnxruntime
           pip install -q --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
-      - name: Train 2D piece silhouette CNN (ONNX)
+      - name: Train Chess.com Neo RGB 48x48 CNN
         run: |
           mkdir -p app/src/main/assets
-          cat << 'EOF' > train_model.py
-          import concurrent.futures
+          cat << 'EOF' > train_neo.py
           import io
           import os
           import random
-          import subprocess
           import urllib.request
           from pathlib import Path
 
@@ -52,220 +48,171 @@ jobs:
           CLASSES = ["1", "P", "N", "B", "R", "Q", "K", "p", "n", "b", "r", "q", "k"]
           PIECE_KEYS = ["wp", "wn", "wb", "wr", "wq", "wk", "bp", "bn", "bb", "br", "bq", "bk"]
           KEY_TO_IDX = {k: i + 1 for i, k in enumerate(PIECE_KEYS)}
-          LICHESS_MAP = {
-              "wp": "wP", "wn": "wN", "wb": "wB", "wr": "wR", "wq": "wQ", "wk": "wK",
-              "bp": "bP", "bn": "bN", "bb": "bB", "br": "bR", "bq": "bQ", "bk": "bK",
-          }
 
-          CHESSCOM_THEMES = [
-              "neo", "classic", "wood", "tournament", "bases",
-              "icy_sea", "newspaper", "glass", "alpha", "modern", "metal", "dash"
-          ]
-          LICHESS_THEMES = [
-              "cburnett", "merida", "staunty", "maestro", "cardinal", "california", "tatiana"
-          ]
-
-          BOARD_COLORS = [
-              ((235, 236, 208), (119, 149, 86)),   # Chess.com Green
-              ((246, 246, 105), (186, 202, 68)),   # Chess.com Move highlight
-              ((240, 217, 181), (181, 136, 99)),   # Brown / Lichess
-              ((222, 227, 230), (140, 162, 173)),  # Blue / Icy
-              ((234, 233, 210), (75, 115, 153)),   # Tournament blue
-              ((240, 241, 240), (196, 216, 228)),  # Light gray-blue
-              ((214, 214, 214), (115, 115, 115)),  # Monochrome
+          # Weighted heavily toward Chess.com default Green + highlights, plus other Chess.com board themes
+          BOARD_SQUARES = [
+              ((235, 236, 208), (115, 149, 82)),   # Chess.com Green (default)
+              ((235, 236, 208), (119, 149, 86)),   # Chess.com Green variant
+              ((245, 246, 130), (185, 202, 67)),   # Chess.com Green selected / last move
+              ((246, 246, 105), (186, 202, 68)),   # Chess.com Green highlight variant
+              ((235, 236, 208), (115, 149, 82)),   # Extra weight for default Green
+              ((245, 246, 130), (185, 202, 67)),   # Extra weight for yellow highlight
+              ((240, 217, 181), (181, 136, 99)),   # Brown
+              ((234, 233, 210), (75, 115, 153)),   # Tournament Blue
+              ((222, 227, 230), (140, 162, 173)),  # Icy Sea
               ((236, 218, 185), (174, 138, 104)),  # Wood
+              ((214, 214, 214), (115, 115, 115)),  # Newspaper / Gray
               ((225, 225, 240), (132, 118, 186)),  # Purple
           ]
 
-          HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"}
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0 (Linux; Android 14; POCO X7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+              "Accept": "image/png,image/*;q=0.9,*/*;q=0.8",
+              "Referer": "https://www.chess.com/",
+          }
 
-          def fetch_bytes(url: str) -> bytes | None:
-              try:
-                  req = urllib.request.Request(url, headers=HEADERS)
-                  with urllib.request.urlopen(req, timeout=12) as resp:
-                      if resp.status == 200:
-                          return resp.read()
-              except Exception:
-                  return None
-              return None
-
-          def load_chesscom_set(theme: str):
-              imgs = {}
-              for k in PIECE_KEYS:
-                  url = f"https://images.chesscomfiles.com/chess-themes/pieces/{theme}/150/{k}.png"
-                  data = fetch_bytes(url)
-                  if not data:
-                      return None
+          def download_neo_piece(k: str) -> Image.Image:
+              urls = [
+                  f"https://images.chesscomfiles.com/chess-themes/pieces/neo/150/{k}.png",
+                  f"https://www.chess.com/chess-themes/pieces/neo/150/{k}.png",
+                  f"https://images.chesscomfiles.com/chess-themes/pieces/neo/300/{k}.png",
+              ]
+              last_err = None
+              for url in urls:
                   try:
-                      imgs[k] = Image.open(io.BytesIO(data)).convert("RGBA").resize((64, 64), Image.BILINEAR)
-                  except Exception:
-                      return None
-              return (f"chesscom_{theme}", imgs)
+                      req = urllib.request.Request(url, headers=HEADERS)
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          if resp.status == 200:
+                              return Image.open(io.BytesIO(resp.read())).convert("RGBA").resize((96, 96), Image.BILINEAR)
+                  except Exception as e:
+                      last_err = e
+              raise RuntimeError(f"Failed to download Chess.com Neo sprite {k}: {last_err}")
 
-          def load_lichess_set(theme: str):
-              imgs = {}
-              for k in PIECE_KEYS:
-                  svg_name = LICHESS_MAP[k]
-                  url = f"https://raw.githubusercontent.com/lichess-org/lila/master/public/piece/{theme}/{svg_name}.svg"
-                  data = fetch_bytes(url)
-                  if not data:
-                      return None
-                  try:
-                      proc = subprocess.run(
-                          ["rsvg-convert", "-w", "64", "-h", "64", "-f", "png"],
-                          input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
-                      )
-                      if proc.returncode != 0 or not proc.stdout:
-                          return None
-                      imgs[k] = Image.open(io.BytesIO(proc.stdout)).convert("RGBA")
-                  except Exception:
-                      return None
-              return (f"lichess_{theme}", imgs)
+          neo_pieces = {k: download_neo_piece(k) for k in PIECE_KEYS}
+          print("Downloaded all 12 Chess.com Neo sprites successfully.")
 
-          def load_local_set():
-              imgs = {}
-              for k in PIECE_KEYS:
-                  p = Path(f"{k}.png")
-                  if not p.exists():
-                      return None
-                  try:
-                      imgs[k] = Image.open(p).convert("RGBA").resize((64, 64), Image.BILINEAR)
-                  except Exception:
-                      return None
-              return ("local_repo", imgs)
+          def pick_bg_color():
+              if random.random() < 0.88:
+                  pair = random.choice(BOARD_SQUARES)
+                  c = pair[random.randint(0, 1)]
+                  # Tiny color jitter for screen/gamma differences
+                  return tuple(max(0, min(255, ch + random.randint(-6, 6))) for ch in c)
+              r = random.randint(70, 245)
+              g = random.randint(70, 245)
+              b = random.randint(70, 245)
+              return (r, g, b)
 
-          piece_sets = []
-          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-              futs = [ex.submit(load_chesscom_set, t) for t in CHESSCOM_THEMES]
-              futs += [ex.submit(load_lichess_set, t) for t in LICHESS_THEMES]
-              for f in concurrent.futures.as_completed(futs):
-                  res = f.result()
-                  if res is not None:
-                      piece_sets.append(res)
-
-          local = load_local_set()
-          if local is not None:
-              piece_sets.append(local)
-
-          print(f"Loaded {len(piece_sets)} piece sets:", [name for name, _ in piece_sets])
-          assert len(piece_sets) >= 1, "No piece sets could be downloaded or loaded!"
-
-          def random_square_bg():
-              if random.random() < 0.8:
-                  pair = random.choice(BOARD_COLORS)
-                  base = pair[random.randint(0, 1)]
-              else:
-                  v = random.randint(65, 245)
-                  base = (
-                      max(0, min(255, v + random.randint(-35, 35))),
-                      max(0, min(255, v + random.randint(-35, 35))),
-                      max(0, min(255, v + random.randint(-35, 35))),
-                  )
-              img = Image.new("RGBA", (64, 64), base + (255,))
+          def make_square_bg(base_rgb):
+              img = Image.new("RGBA", (96, 96), base_rgb + (255,))
               draw = ImageDraw.Draw(img, "RGBA")
-              if random.random() < 0.14:
+              # Simulate rank/file coordinate labels on border squares (a-h, 1-8)
+              if random.random() < 0.20:
+                  lum = 0.299 * base_rgb[0] + 0.587 * base_rgb[1] + 0.114 * base_rgb[2]
+                  txt_col = (115, 149, 82, 235) if lum > 175 else (235, 236, 208, 235)
                   ch = random.choice("12345678abcdefgh")
-                  col = (40, 40, 40, 180) if sum(base) > 380 else (235, 235, 235, 180)
                   if ch.isdigit():
-                      draw.text((2, 1), ch, fill=col)
+                      draw.text((4, 3), ch, fill=txt_col)
                   else:
-                      draw.text((53, 51), ch, fill=col)
+                      draw.text((83, 80), ch, fill=txt_col)
               return img
 
-          def to_gray32(img: Image.Image) -> np.ndarray:
+          def to_chw48(img: Image.Image) -> np.ndarray:
+              if random.random() < 0.20:
+                  img = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.3, 0.7)))
+              rgb = img.convert("RGB").resize((48, 48), Image.BILINEAR)
+              arr = np.asarray(rgb, dtype=np.float32) / 255.0
+              gain = random.uniform(0.92, 1.08)
+              bias = random.uniform(-0.04, 0.04)
+              arr = np.clip(arr * gain + bias, 0.0, 1.0)
               if random.random() < 0.25:
-                  img = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.3, 0.8)))
-              rgb = img.convert("RGB").resize((32, 32), Image.BILINEAR)
-              arr = np.asarray(rgb, dtype=np.float32)
-              gray = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
-              gain = random.uniform(0.86, 1.14)
-              bias = random.uniform(-0.06, 0.06)
-              gray = np.clip(gray * gain + bias, 0.0, 1.0)
-              if random.random() < 0.3:
-                  gray = np.clip(gray + np.random.normal(0, 0.015, gray.shape).astype(np.float32), 0.0, 1.0)
-              return gray
+                  arr = np.clip(arr + np.random.normal(0, 0.01, arr.shape).astype(np.float32), 0.0, 1.0)
+              return np.transpose(arr, (2, 0, 1))
 
           X_list, y_list = [], []
 
-          # Empty tiles (clean, legal move dots, capture rings, coordinates)
-          for _ in range(3200):
-              bg = random_square_bg()
-              draw = ImageDraw.Draw(bg, "RGBA")
-              r = random.random()
-              if r < 0.20:
-                  rad = random.randint(8, 12)
-                  draw.ellipse((32 - rad, 32 - rad, 32 + rad, 32 + rad), fill=(0, 0, 0, random.randint(25, 65)))
-              elif r < 0.28:
-                  draw.ellipse((4, 4, 60, 60), outline=(0, 0, 0, random.randint(35, 75)), width=random.randint(3, 5))
-              X_list.append(to_gray32(bg))
+          # 1. Empty squares (plain, yellow highlight, gray move dot, capture ring, pre-move tint)
+          for _ in range(3000):
+              bg_col = pick_bg_color()
+              sq = make_square_bg(bg_col)
+              draw = ImageDraw.Draw(sq, "RGBA")
+              p = random.random()
+              if p < 0.30:
+                  # Chess.com legal move dot (exact gray circle in center)
+                  rad = random.randint(13, 18)
+                  draw.ellipse((48 - rad, 48 - rad, 48 + rad, 48 + rad), fill=(0, 0, 0, random.randint(28, 55)))
+              elif p < 0.38:
+                  # Empty square subtle ring
+                  draw.ellipse((6, 6, 90, 90), outline=(0, 0, 0, random.randint(28, 55)), width=random.randint(6, 9))
+              X_list.append(to_chw48(sq))
               y_list.append(0)
 
-          # Piece tiles across all downloaded themes
-          samples_per_set_piece = max(45, min(140, 1200 // len(piece_sets)))
-          for _, imgs in piece_sets:
-              for k in PIECE_KEYS:
-                  cls_idx = KEY_TO_IDX[k]
-                  base_piece = imgs[k]
-                  for _ in range(samples_per_set_piece):
-                      bg = random_square_bg()
-                      if k in ("wk", "bk") and random.random() < 0.15:
-                          d = ImageDraw.Draw(bg, "RGBA")
-                          d.ellipse((6, 6, 58, 58), fill=(230, 35, 35, 110))
-                      scale = random.uniform(0.84, 1.05)
-                      sz = max(44, int(round(64 * scale)))
-                      p_img = base_piece.resize((sz, sz), Image.BILINEAR)
-                      ox = (64 - sz) // 2 + random.randint(-3, 3)
-                      oy = (64 - sz) // 2 + random.randint(-3, 3)
-                      bg.alpha_composite(p_img, (ox, oy))
-                      if random.random() < 0.08:
-                          d = ImageDraw.Draw(bg, "RGBA")
-                          d.ellipse((3, 3, 61, 61), outline=(0, 0, 0, 55), width=4)
-                      X_list.append(to_gray32(bg))
-                      y_list.append(cls_idx)
+          # 2. All 12 Neo pieces with realistic placement, highlights, rings, check glow, slight crop jitter
+          for k in PIECE_KEYS:
+              cls_idx = KEY_TO_IDX[k]
+              sprite = neo_pieces[k]
+              for _ in range(950):
+                  bg_col = pick_bg_color()
+                  sq = make_square_bg(bg_col)
+                  draw = ImageDraw.Draw(sq, "RGBA")
+                  # Check red glow on kings
+                  if k in ("wk", "bk") and random.random() < 0.16:
+                      draw.ellipse((6, 6, 90, 90), fill=(235, 40, 40, random.randint(110, 165)))
+                  # Capture ring around enemy piece
+                  if random.random() < 0.14:
+                      draw.ellipse((5, 5, 91, 91), outline=(0, 0, 0, random.randint(30, 55)), width=random.randint(6, 9))
+                  scale = random.uniform(0.93, 1.05)
+                  sz = int(round(96 * scale))
+                  p_img = sprite.resize((sz, sz), Image.BILINEAR)
+                  ox = (96 - sz) // 2 + random.randint(-4, 4)
+                  oy = (96 - sz) // 2 + random.randint(-4, 4)
+                  sq.alpha_composite(p_img, (ox, oy))
+                  X_list.append(to_chw48(sq))
+                  y_list.append(cls_idx)
 
-          X = np.stack(X_list)[:, None, :, :].astype(np.float32)
+          X = np.stack(X_list).astype(np.float32)
           y = np.array(y_list, dtype=np.int64)
           perm = np.random.permutation(len(y))
           X, y = X[perm], y[perm]
 
-          split = int(len(y) * 0.9)
+          split = int(len(y) * 0.92)
           X_tr, y_tr = torch.from_numpy(X[:split]), torch.from_numpy(y[:split])
           X_va, y_va = torch.from_numpy(X[split:]), torch.from_numpy(y[split:])
           print(f"Dataset ready: train={len(y_tr)}, val={len(y_va)}")
 
-          class TileCNN(nn.Module):
+          class NeoCNN(nn.Module):
               def __init__(self):
                   super().__init__()
                   self.net = nn.Sequential(
-                      nn.Conv2d(1, 24, 3, padding=1),
+                      nn.Conv2d(3, 24, 3, padding=1),
                       nn.BatchNorm2d(24),
                       nn.ReLU(inplace=True),
-                      nn.MaxPool2d(2),
+                      nn.MaxPool2d(2),  # 24x24
                       nn.Conv2d(24, 48, 3, padding=1),
                       nn.BatchNorm2d(48),
                       nn.ReLU(inplace=True),
-                      nn.MaxPool2d(2),
+                      nn.MaxPool2d(2),  # 12x12
                       nn.Conv2d(48, 64, 3, padding=1),
                       nn.BatchNorm2d(64),
                       nn.ReLU(inplace=True),
-                      nn.MaxPool2d(2),
-                      nn.Conv2d(64, 32, 1),
-                      nn.BatchNorm2d(32),
+                      nn.MaxPool2d(2),  # 6x6
+                      nn.Conv2d(64, 64, 3, padding=1),
+                      nn.BatchNorm2d(64),
                       nn.ReLU(inplace=True),
+                      nn.MaxPool2d(2),  # 3x3
                       nn.Flatten(),
                       nn.Dropout(0.15),
-                      nn.Linear(32 * 4 * 4, 64),
+                      nn.Linear(64 * 3 * 3, 96),
                       nn.ReLU(inplace=True),
-                      nn.Linear(64, 13),
+                      nn.Linear(96, 13),
                   )
 
               def forward(self, x):
                   return self.net(x)
 
           torch.set_num_threads(os.cpu_count() or 4)
-          model = TileCNN()
-          opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=1e-4)
-          epochs = 22
+          model = NeoCNN()
+          opt = torch.optim.AdamW(model.parameters(), lr=2.2e-3, weight_decay=1e-4)
+          epochs = 18
           sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
           loss_fn = nn.CrossEntropyLoss()
           bs = 128
@@ -285,30 +232,60 @@ jobs:
           with torch.no_grad():
               preds = model(X_va).argmax(dim=1)
               acc = (preds == y_va).float().mean().item() * 100.0
-          print(f"Validation accuracy: {acc:.2f}%")
-          assert acc > 92.0, f"Validation accuracy too low: {acc:.2f}%"
+          print(f"Neo validation accuracy: {acc:.2f}%")
+          assert acc > 98.5, f"Accuracy too low: {acc:.2f}%"
 
-          out_path = "app/src/main/assets/chess_cnn.onnx"
-          dummy = torch.zeros(64, 1, 32, 32, dtype=torch.float32)
+          # Full-board sanity test (starting position with g2 highlighted yellow + dots on g3/g4)
+          start_grid = [
+              ["br","bn","bb","bq","bk","bb","bn","br"],
+              ["bp"]*8,
+              [None]*8, [None]*8, [None]*8, [None]*8,
+              ["wp"]*8,
+              ["wr","wn","wb","wq","wk","wb","wn","wr"],
+          ]
+          batch = []
+          expected = []
+          for r in range(8):
+              for c in range(8):
+                  is_light = (r + c) % 2 == 0
+                  if r == 6 and c == 6:
+                      col = (245, 246, 130)  # g2 yellow highlight
+                  else:
+                      col = (235, 236, 208) if is_light else (115, 149, 82)
+                  sq = Image.new("RGBA", (96, 96), col + (255,))
+                  d = ImageDraw.Draw(sq, "RGBA")
+                  if (r == 5 and c == 6) or (r == 4 and c == 6):
+                      d.ellipse((32, 32, 64, 64), fill=(0, 0, 0, 42))  # g3/g4 dots
+                  pk = start_grid[r][c]
+                  if pk:
+                      sq.alpha_composite(neo_pieces[pk], (0, 0))
+                      expected.append(KEY_TO_IDX[pk])
+                  else:
+                      expected.append(0)
+                  rgb = sq.convert("RGB").resize((48, 48), Image.BILINEAR)
+                  arr = np.transpose(np.asarray(rgb, dtype=np.float32) / 255.0, (2, 0, 1))
+                  batch.append(arr)
+
+          with torch.no_grad():
+              test_preds = model(torch.from_numpy(np.stack(batch))).argmax(dim=1).tolist()
+          correct_cells = sum(a == b for a, b in zip(test_preds, expected))
+          print(f"Start-board + highlight + dots sanity check: {correct_cells}/64")
+          assert correct_cells == 64, f"Sanity check failed: {correct_cells}/64"
+
+          out_path = "app/src/main/assets/chess_neo.onnx"
+          dummy = torch.zeros(64, 3, 48, 48, dtype=torch.float32)
           try:
-              torch.onnx.export(
-                  model, dummy, out_path,
-                  input_names=["input"], output_names=["logits"],
-                  opset_version=13, dynamo=False
-              )
+              torch.onnx.export(model, dummy, out_path, input_names=["input"], output_names=["logits"], opset_version=13, dynamo=False)
           except TypeError:
-              torch.onnx.export(
-                  model, dummy, out_path,
-                  input_names=["input"], output_names=["logits"],
-                  opset_version=13
-              )
+              torch.onnx.export(model, dummy, out_path, input_names=["input"], output_names=["logits"], opset_version=13)
 
           sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
-          out = sess.run(["logits"], {"input": np.zeros((64, 1, 32, 32), dtype=np.float32)})[0]
-          assert out.shape == (64, 13), f"Unexpected ONNX output shape: {out.shape}"
+          out = sess.run(["logits"], {"input": np.stack(batch).astype(np.float32)})[0]
+          assert out.shape == (64, 13)
+          assert (out.argmax(axis=1).tolist() == expected), "ONNX inference mismatch on sanity board!"
           print("ONNX verified:", out_path, "size:", os.path.getsize(out_path), "bytes")
           EOF
-          python3 train_model.py
+          python3 train_neo.py
 
       - name: Generate Android project & engine
         run: |
@@ -363,8 +340,8 @@ jobs:
                   applicationId = "com.chessassist"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0-neo"
                   ndk { abiFilters += listOf("arm64-v8a") }
               }
               compileOptions {
@@ -390,7 +367,7 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:allowBackup="false"
-                  android:label="Chess Overlay"
+                  android:label="Chess Neo Overlay"
                   android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -432,6 +409,7 @@ jobs:
           import android.os.IBinder
           import android.os.Looper
           import android.provider.Settings
+          import android.util.DisplayMetrics
           import android.view.*
           import android.widget.*
           import androidx.activity.result.contract.ActivityResultContracts
@@ -443,6 +421,7 @@ jobs:
           import kotlin.math.*
 
           data class MoveArrow(val fromCol: Int, val fromRow: Int, val toCol: Int, val toRow: Int, val uci: String)
+          data class BoardScanResult(val fen: String, val grid: Array<CharArray>)
 
           class StockfishEngine(private val context: Context) {
               private var process: java.lang.Process? = null
@@ -461,29 +440,29 @@ jobs:
                       process = p
                       writer = BufferedWriter(OutputStreamWriter(p.outputStream))
                       reader = BufferedReader(InputStreamReader(p.inputStream))
-                      send("uci"); waitFor("uciok", 3000L)
+                      send("uci"); waitForPrefix("uciok", 3000L)
                       send("setoption name Threads value 2")
                       send("setoption name Hash value 32")
-                      send("isready"); waitFor("readyok", 3000L)
+                      send("isready"); waitForPrefix("readyok", 3000L)
                       true
                   } catch (_: Exception) { stop(); false }
               }
 
-              @Synchronized fun bestMove(fen: String, ms: Int = 300): String? {
+              @Synchronized fun bestMove(fen: String, ms: Int = 350): String? {
                   if (process?.isAlive != true && !start()) return null
                   return try {
                       send("ucinewgame")
                       send("position fen $fen")
                       send("go movetime $ms")
-                      waitFor("bestmove", 6000L).asReversed().firstOrNull { it.startsWith("bestmove ") }
+                      waitForPrefix("bestmove ", 6000L).asReversed().firstOrNull { it.startsWith("bestmove ") }
                           ?.removePrefix("bestmove ")?.trim()?.split(" ")?.firstOrNull()
-                          ?.takeIf { it.isNotEmpty() && it != "(none)" }
+                          ?.takeIf { it.length >= 4 && it != "(none)" }
                   } catch (_: Exception) { null }
               }
 
               private fun send(cmd: String) { writer?.apply { write(cmd); newLine(); flush() } }
 
-              private fun waitFor(marker: String, timeoutMs: Long): List<String> {
+              private fun waitForPrefix(prefix: String, timeoutMs: Long): List<String> {
                   val r = reader ?: return emptyList()
                   val out = mutableListOf<String>()
                   val end = System.currentTimeMillis() + timeoutMs
@@ -491,7 +470,7 @@ jobs:
                       if (!r.ready()) { Thread.sleep(10); continue }
                       val line = r.readLine() ?: break
                       out.add(line)
-                      if (line.contains(marker)) break
+                      if (line.startsWith(prefix) || line.trim() == prefix.trim()) break
                   }
                   return out
               }
@@ -505,9 +484,11 @@ jobs:
               }
           }
 
-          class BoardAnalyzer(context: Context) {
+          class NeoBoardScanner(context: Context) {
               companion object {
                   private val CLASSES = charArrayOf('1', 'P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k')
+                  private const val TILE_SZ = 48
+                  private const val TILE_AREA = TILE_SZ * TILE_SZ
               }
 
               private val ortEnv: OrtEnvironment = OrtEnvironment.getEnvironment()
@@ -515,7 +496,7 @@ jobs:
 
               init {
                   runCatching {
-                      val bytes = context.assets.open("chess_cnn.onnx").use { it.readBytes() }
+                      val bytes = context.assets.open("chess_neo.onnx").use { it.readBytes() }
                       val opts = OrtSession.SessionOptions()
                       opts.setIntraOpNumThreads(2)
                       ortSession = ortEnv.createSession(bytes, opts)
@@ -541,107 +522,78 @@ jobs:
                       gray[i] = 0.299f * ((px shr 16) and 0xFF) + 0.587f * ((px shr 8) and 0xFF) + 0.114f * (px and 0xFF)
                   }
 
-                  fun luma(x: Int, y: Int): Float {
-                      val cx = x.coerceIn(0, w - 1)
-                      val cy = y.coerceIn(0, h - 1)
-                      return gray[cy * w + cx]
-                  }
+                  val minTop = (h * 0.05f).toInt()
+                  val margins = intArrayOf(0, 6, 12, 18)
 
-                  fun rowAlt(left: Int, cell: Float, y: Int): Double {
-                      if (y < 2 || y >= h - 2) return 0.0
-                      var sum = 0.0
-                      val off = maxOf(3, (cell * 0.06f).toInt())
-                      for (c in 1 until 8) {
-                          val xLine = (left + c * cell).roundToInt()
-                          val diff = luma(xLine + off, y) - luma(xLine - off, y)
-                          sum += if (c % 2 == 0) diff else -diff
-                      }
-                      return abs(sum) / 7.0
-                  }
-
-                  fun scoreCandidate(left: Int, top: Int, side: Int): Double {
-                      val cell = side / 8f
-                      val off = maxOf(3, (cell * 0.06f).toInt())
-
-                      // 1. Sharpness of the 7 internal horizontal rank borders (alternating parity)
-                      var hEdgeSum = 0.0
-                      for (k in 1 until 8) {
-                          val yLine = (top + k * cell).roundToInt()
-                          for (c in 0 until 8) {
-                              val x1 = (left + (c + 0.12f) * cell).roundToInt()
-                              val x2 = (left + (c + 0.88f) * cell).roundToInt()
-                              val d1 = luma(x1, yLine + off) - luma(x1, yLine - off)
-                              val d2 = luma(x2, yLine + off) - luma(x2, yLine - off)
-                              val d = (d1 + d2) * 0.5
-                              val parity = if ((k + c) % 2 == 0) 1.0 else -1.0
-                              hEdgeSum += d * parity
-                          }
-                      }
-                      val edgeScore = abs(hEdgeSum) / 56.0
-
-                      // 2. Vertical checkerboard alternation inside each of the 8 rows
-                      var rowSum = 0.0
-                      var firstRow = 0.0
-                      var lastRow = 0.0
-                      for (r in 0 until 8) {
-                          val yTop = (top + (r + 0.14f) * cell).roundToInt()
-                          val yBot = (top + (r + 0.86f) * cell).roundToInt()
-                          val v = 0.5 * (rowAlt(left, cell, yTop) + rowAlt(left, cell, yBot))
-                          rowSum += v
-                          if (r == 0) firstRow = v
-                          if (r == 7) lastRow = v
-                      }
-                      val meanRow = rowSum / 8.0
-
-                      // 3. Penalize if a row outside the box still looks like checkerboard (prevents 1-row shift)
-                      val aboveOut = rowAlt(left, cell, (top - 0.35f * cell).roundToInt())
-                      val belowOut = rowAlt(left, cell, (top + side + 0.35f * cell).roundToInt())
-
-                      return edgeScore * 1.8 + meanRow * 1.0 + minOf(firstRow, lastRow) * 1.5 - 0.65 * (aboveOut + belowOut)
-                  }
-
-                  val margins = listOf(0, (w * 0.015f).toInt(), (w * 0.03f).toInt())
                   var bestRect = Rect(0, (h - w) / 2, w, (h + w) / 2)
                   var bestScore = -1e9
 
+                  val pref = DoubleArray(h + 1)
+                  val absPref = DoubleArray(h + 1)
+
                   for (margin in margins) {
                       val side = minOf(w - margin * 2, h)
-                      if (side < 200) continue
+                      if (side < 240) continue
                       val left = (w - side) / 2
-                      val minTop = (h * 0.05f).toInt()
+                      val cell = side / 8.0f
+                      val off = maxOf(3, (cell * 0.045f).toInt())
                       val maxTop = (h - side - (h * 0.04f).toInt()).coerceAtLeast(minTop)
 
-                      var coarseBestTop = minTop
-                      var coarseBestScore = -1e9
-                      var t = minTop
-                      while (t <= maxTop) {
-                          val s = scoreCandidate(left, t, side)
-                          if (s > coarseBestScore) {
-                              coarseBestScore = s
-                              coarseBestTop = t
+                      // Build 1D vertical-border checkerboard wave:
+                      // Rank 0 (top) always has light-left/dark-right (both as White and as Black!),
+                      // so at vertical border k=1 (light->dark), luma(right)-luma(left) < 0 -> positive after sign flip.
+                      pref[0] = 0.0
+                      absPref[0] = 0.0
+                      for (y in 0 until h) {
+                          val rowBase = y * w
+                          var s = 0.0
+                          for (k in 1..7) {
+                              val x = (left + k * cell).roundToInt()
+                              val xl = (x - off).coerceIn(0, w - 1)
+                              val xr = (x + off).coerceIn(0, w - 1)
+                              val diff = (gray[rowBase + xr] - gray[rowBase + xl]).toDouble()
+                              s += if (k % 2 == 1) -diff else diff
                           }
-                          t += 4
+                          val v = s / 7.0
+                          pref[y + 1] = pref[y] + v
+                          absPref[y + 1] = absPref[y] + abs(v)
                       }
 
-                      val refineStart = (coarseBestTop - 8).coerceAtLeast(minTop)
-                      val refineEnd = (coarseBestTop + 8).coerceAtMost(maxTop)
-                      for (rt in refineStart..refineEnd) {
-                          val s = scoreCandidate(left, rt, side)
-                          if (s > bestScore) {
-                              bestScore = s
-                              bestRect = Rect(left, rt, left + side, rt + side)
+                      val outBand = maxOf(6, (cell * 0.22f).roundToInt())
+                      for (top in minTop..maxTop) {
+                          var sumRanks = 0.0
+                          var minRank = 1e9
+                          for (r in 0 until 8) {
+                              val y0 = (top + r * cell).roundToInt().coerceIn(0, h - 1)
+                              val y1 = (top + (r + 1) * cell).roundToInt().coerceIn(y0 + 1, h)
+                              val mean = (pref[y1] - pref[y0]) / (y1 - y0)
+                              val signed = if (r % 2 == 0) mean else -mean
+                              sumRanks += signed
+                              if (signed < minRank) minRank = signed
+                          }
+                          val above0 = (top - outBand).coerceAtLeast(0)
+                          val aboveAbs = (absPref[top] - absPref[above0]) / maxOf(1, top - above0)
+                          val below1 = (top + side + outBand).coerceAtMost(h)
+                          val belowAbs = (absPref[below1] - absPref[top + side]) / maxOf(1, below1 - (top + side))
+
+                          // Tiny bias for full-width margin=0 (standard Chess.com Android portrait layout)
+                          val widthBonus = if (margin == 0) 1.5 else 0.0
+                          val score = (sumRanks / 8.0) + minRank * 1.6 - 0.85 * (aboveAbs + belowAbs) + widthBonus
+                          if (score > bestScore) {
+                              bestScore = score
+                              bestRect = Rect(left, top, left + side, top + side)
                           }
                       }
                   }
                   return bestRect
               }
 
-              fun extractFen(frame: Bitmap, rect: Rect, asBlack: Boolean, turn: Char): String? {
+              fun scanBoard(frame: Bitmap, rect: Rect, asBlack: Boolean, turn: Char): BoardScanResult? {
                   val session = ortSession ?: return null
                   val cwF = rect.width() / 8f
                   val chF = rect.height() / 8f
-                  val inputBuf = FloatArray(64 * 32 * 32)
-                  val tilePx = IntArray(32 * 32)
+                  val inputBuf = FloatArray(64 * 3 * TILE_AREA)
+                  val tilePx = IntArray(TILE_AREA)
 
                   for (r in 0 until 8) {
                       for (c in 0 until 8) {
@@ -651,24 +603,25 @@ jobs:
                           val ch = chF.roundToInt().coerceAtLeast(1).coerceAtMost(frame.height - y0)
 
                           val crop = Bitmap.createBitmap(frame, x0, y0, cw, ch)
-                          val scaled = Bitmap.createScaledBitmap(crop, 32, 32, true)
-                          scaled.getPixels(tilePx, 0, 32, 0, 0, 32, 32)
+                          val scaled = Bitmap.createScaledBitmap(crop, TILE_SZ, TILE_SZ, true)
+                          scaled.getPixels(tilePx, 0, TILE_SZ, 0, 0, TILE_SZ, TILE_SZ)
                           crop.recycle()
                           scaled.recycle()
 
-                          val base = (r * 8 + c) * 1024
-                          for (i in 0 until 1024) {
+                          val base = (r * 8 + c) * 3 * TILE_AREA
+                          val gBase = base + TILE_AREA
+                          val bBase = base + 2 * TILE_AREA
+                          for (i in 0 until TILE_AREA) {
                               val px = tilePx[i]
-                              val y = 0.299f * ((px shr 16) and 0xFF) +
-                                  0.587f * ((px shr 8) and 0xFF) +
-                                  0.114f * (px and 0xFF)
-                              inputBuf[base + i] = y / 255.0f
+                              inputBuf[base + i] = ((px shr 16) and 0xFF) / 255.0f
+                              inputBuf[gBase + i] = ((px shr 8) and 0xFF) / 255.0f
+                              inputBuf[bBase + i] = (px and 0xFF) / 255.0f
                           }
                       }
                   }
 
                   val logits: Array<FloatArray> = try {
-                      OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputBuf), longArrayOf(64L, 1L, 32L, 32L)).use { tensor ->
+                      OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputBuf), longArrayOf(64L, 3L, TILE_SZ.toLong(), TILE_SZ.toLong())).use { tensor ->
                           session.run(mapOf("input" to tensor)).use { res ->
                               @Suppress("UNCHECKED_CAST")
                               res.get(0).value as Array<FloatArray>
@@ -678,7 +631,6 @@ jobs:
                       return null
                   }
 
-                  // Map screen coordinates -> standard FEN grid (rank 8 at index 0 .. rank 1 at index 7)
                   val probs = Array(8) { Array(8) { FloatArray(13) } }
                   val cls = Array(8) { IntArray(8) }
 
@@ -723,7 +675,7 @@ jobs:
                       }
                   }
 
-                  // Enforce exactly one White King (6) and one Black King (12)
+                  // Exactly one White King (6) and one Black King (12)
                   fun enforceSingleKing(kingIdx: Int, otherKingIdx: Int) {
                       val found = mutableListOf<Pair<Int, Int>>()
                       for (rr in 0 until 8) for (cc in 0 until 8) if (cls[rr][cc] == kingIdx) found.add(rr to cc)
@@ -759,11 +711,13 @@ jobs:
                   enforceSingleKing(6, 12)
                   enforceSingleKing(12, 6)
 
+                  val grid = Array(8) { CharArray(8) }
                   val sb = StringBuilder()
                   for (rr in 0 until 8) {
                       var empty = 0
                       for (cc in 0 until 8) {
                           val ch = CLASSES[cls[rr][cc]]
+                          grid[rr][cc] = ch
                           if (ch == '1') {
                               empty++
                           } else {
@@ -776,13 +730,13 @@ jobs:
                   }
 
                   val castling = buildString {
-                      if (CLASSES[cls[7][4]] == 'K' && CLASSES[cls[7][7]] == 'R') append('K')
-                      if (CLASSES[cls[7][4]] == 'K' && CLASSES[cls[7][0]] == 'R') append('Q')
-                      if (CLASSES[cls[0][4]] == 'k' && CLASSES[cls[0][7]] == 'r') append('k')
-                      if (CLASSES[cls[0][4]] == 'k' && CLASSES[cls[0][0]] == 'r') append('q')
+                      if (grid[7][4] == 'K' && grid[7][7] == 'R') append('K')
+                      if (grid[7][4] == 'K' && grid[7][0] == 'R') append('Q')
+                      if (grid[0][4] == 'k' && grid[0][7] == 'r') append('k')
+                      if (grid[0][4] == 'k' && grid[0][0] == 'r') append('q')
                   }.ifEmpty { "-" }
 
-                  return "$sb $turn $castling - 0 1"
+                  return BoardScanResult("$sb $turn $castling - 0 1", grid)
               }
 
               fun uciToArrow(uci: String): MoveArrow? {
@@ -798,10 +752,12 @@ jobs:
           class OverlayArrowView(context: Context) : View(context) {
               private val rectRef = AtomicReference<Rect?>(null)
               private val arrowRef = AtomicReference<MoveArrow?>(null)
+              private val gridRef = AtomicReference<Array<CharArray>?>(null)
               @Volatile var flipped = false
+              @Volatile var showLabels = false
 
               private val borderP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                  color = Color.argb(170, 0, 230, 130); style = Paint.Style.STROKE; strokeWidth = 4f
+                  color = Color.argb(190, 0, 230, 130); style = Paint.Style.STROKE; strokeWidth = 4f
               }
               private val lineP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                   color = Color.argb(235, 255, 135, 0); style = Paint.Style.STROKE; strokeWidth = 15f; strokeCap = Paint.Cap.ROUND
@@ -810,26 +766,68 @@ jobs:
                   color = Color.argb(245, 255, 135, 0); style = Paint.Style.FILL
               }
               private val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                  color = Color.argb(230, 0, 230, 130); style = Paint.Style.FILL
+                  color = Color.argb(235, 0, 230, 130); style = Paint.Style.FILL
+              }
+              private val labelBgP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(175, 15, 15, 20); style = Paint.Style.FILL
+              }
+              private val labelTxtP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE; textSize = 26f; typeface = Typeface.MONOSPACE; isFakeBoldText = true
               }
 
-              fun update(r: Rect?, m: MoveArrow?, flip: Boolean) {
-                  rectRef.set(r); arrowRef.set(m); flipped = flip; postInvalidateOnAnimation()
+              fun update(r: Rect?, m: MoveArrow?, grid: Array<CharArray>?, flip: Boolean) {
+                  rectRef.set(r); arrowRef.set(m); gridRef.set(grid); flipped = flip
+                  postInvalidateOnAnimation()
               }
 
               override fun onDraw(canvas: Canvas) {
                   super.onDraw(canvas)
                   canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
                   val r = rectRef.get() ?: return
-                  canvas.drawRect(r, borderP)
+
+                  // Compensate for any status-bar / window offset so screen coordinates align 1:1
+                  val loc = IntArray(2)
+                  getLocationOnScreen(loc)
+                  val ox = loc[0].toFloat()
+                  val oy = loc[1].toFloat()
+
+                  val left = r.left - ox
+                  val top = r.top - oy
+                  val right = r.right - ox
+                  val bottom = r.bottom - oy
+                  canvas.drawRect(left, top, right, bottom, borderP)
+
+                  val cw = r.width() / 8f
+                  val ch = r.height() / 8f
+
+                  if (showLabels) {
+                      val g = gridRef.get()
+                      if (g != null) {
+                          labelTxtP.textSize = cw * 0.24f
+                          for (sr in 0 until 8) {
+                              for (sc in 0 until 8) {
+                                  val rr = if (flipped) 7 - sr else sr
+                                  val cc = if (flipped) 7 - sc else sc
+                                  val chPiece = g[rr][cc]
+                                  if (chPiece != '1') {
+                                      val tx = left + sc * cw + 6f
+                                      val ty = top + sr * ch + cw * 0.28f
+                                      canvas.drawRect(tx - 3f, top + sr * ch + 3f, tx + cw * 0.24f, ty + 6f, labelBgP)
+                                      labelTxtP.color = if (chPiece.isUpperCase()) Color.rgb(120, 255, 180) else Color.rgb(255, 140, 140)
+                                      canvas.drawText(chPiece.toString(), tx, ty, labelTxtP)
+                                  }
+                              }
+                          }
+                      }
+                  }
+
                   val m = arrowRef.get() ?: return
-                  val cw = r.width() / 8f; val ch = r.height() / 8f
                   val c1 = if (flipped) 7 - m.fromCol else m.fromCol
                   val r1 = if (flipped) 7 - m.fromRow else m.fromRow
                   val c2 = if (flipped) 7 - m.toCol else m.toCol
                   val r2 = if (flipped) 7 - m.toRow else m.toRow
-                  val x1 = r.left + (c1 + 0.5f) * cw; val y1 = r.top + (r1 + 0.5f) * ch
-                  val x2 = r.left + (c2 + 0.5f) * cw; val y2 = r.top + (r2 + 0.5f) * ch
+                  val x1 = left + (c1 + 0.5f) * cw; val y1 = top + (r1 + 0.5f) * ch
+                  val x2 = left + (c2 + 0.5f) * cw; val y2 = top + (r2 + 0.5f) * ch
                   val a = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
                   val len = cw * 0.42f
                   val lx2 = (x2 - len * 0.65f * cos(a)).toFloat()
@@ -850,7 +848,7 @@ jobs:
               companion object { const val EXTRA_CODE = "code"; const val EXTRA_DATA = "data" }
               private lateinit var wm: WindowManager
               private lateinit var engine: StockfishEngine
-              private lateinit var analyzer: BoardAnalyzer
+              private lateinit var scanner: NeoBoardScanner
               private val mainHandler = Handler(Looper.getMainLooper())
               private var arrowView: OverlayArrowView? = null
               private var menuView: View? = null
@@ -871,26 +869,39 @@ jobs:
                   super.onCreate()
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   engine = StockfishEngine(this)
-                  analyzer = BoardAnalyzer(this)
+                  scanner = NeoBoardScanner(this)
+              }
+
+              private fun realScreenSize(): Triple<Int, Int, Int> {
+                  val dpi = resources.displayMetrics.densityDpi
+                  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      val b = wm.maximumWindowMetrics.bounds
+                      Triple(b.width(), b.height(), dpi)
+                  } else {
+                      val dm = DisplayMetrics()
+                      @Suppress("DEPRECATION")
+                      wm.defaultDisplay.getRealMetrics(dm)
+                      Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
+                  }
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   val nm = getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(NotificationChannel("co", "Chess Overlay", NotificationManager.IMPORTANCE_LOW))
-                  val n = Notification.Builder(this, "co").setContentTitle("Chess Overlay").setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  nm.createNotificationChannel(NotificationChannel("co", "Chess Neo Overlay", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "co").setContentTitle("Chess Neo Overlay").setSmallIcon(android.R.drawable.ic_menu_compass).build()
                   if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(1, n)
 
                   val code = intent?.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
                   val data = if (Build.VERSION.SDK_INT >= 33) intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java) else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
                   if (code == Activity.RESULT_OK && data != null) {
                       proj = (getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(code, data)
-                      val dm = resources.displayMetrics
+                      val (rw, rh, dpi) = realScreenSize()
                       thread = HandlerThread("cap").apply { start() }
                       handler = Handler(thread!!.looper)
                       proj?.registerCallback(object : MediaProjection.Callback() {
                           override fun onStop() { stopSelf() }
                       }, handler)
-                      reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2).apply {
+                      reader = ImageReader.newInstance(rw, rh, PixelFormat.RGBA_8888, 2).apply {
                           setOnImageAvailableListener({ rdr ->
                               val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
                               try {
@@ -912,7 +923,7 @@ jobs:
                           }, handler)
                       }
                       vd = proj?.createVirtualDisplay(
-                          "co-vd", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                          "co-vd", rw, rh, dpi,
                           DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler
                       )
                       attachOverlay()
@@ -925,11 +936,19 @@ jobs:
                   if (arrowView != null) return
                   val t = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                   arrowView = OverlayArrowView(this)
-                  wm.addView(arrowView, WindowManager.LayoutParams(
+                  val arrowLp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, t,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                       PixelFormat.TRANSLUCENT
-                  ))
+                  )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      arrowLp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  wm.addView(arrowView, arrowLp)
+
                   val mp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, t,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
@@ -957,7 +976,7 @@ jobs:
                           else -> false
                       }
                   }
-                  val btnSize = (42 * resources.displayMetrics.density).toInt()
+                  val btnSize = (40 * resources.displayMetrics.density).toInt()
                   fun makeBtn(label: String, onClick: (Button) -> Unit) = Button(this).apply {
                       text = label
                       textSize = 13f
@@ -974,6 +993,9 @@ jobs:
                   bar.addView(drag)
                   bar.addView(makeBtn("▶") { triggerScan() })
                   bar.addView(makeBtn("W") { b -> asBlack = !asBlack; b.text = if (asBlack) "B" else "W"; triggerScan() })
+                  bar.addView(makeBtn("👁") {
+                      arrowView?.let { v -> v.showLabels = !v.showLabels; v.postInvalidateOnAnimation() }
+                  })
                   bar.addView(moveBadge)
                   bar.addView(makeBtn("✕") { stopSelf() })
                   menuView = bar
@@ -999,25 +1021,32 @@ jobs:
                               }
                               return@postDelayed
                           }
-                          val board = analyzer.locateBoard(frame)
-                          val fen = analyzer.extractFen(frame, board, asBlack, if (asBlack) 'b' else 'w')
+                          val board = scanner.locateBoard(frame)
+                          val turn = if (asBlack) 'b' else 'w'
+                          val scan = scanner.scanBoard(frame, board, asBlack, turn)
                           frame.recycle()
 
-                          val best = if (fen != null) engine.bestMove(fen, 300) else null
-                          val arrow = best?.let { analyzer.uciToArrow(it) }
+                          val best = if (scan != null) engine.bestMove(scan.fen, 350) else null
+                          val arrow = best?.let { scanner.uciToArrow(it) }
+                          val validArrow = if (arrow != null && scan != null) {
+                              val p = scan.grid[arrow.fromRow][arrow.fromCol]
+                              val ok = if (turn == 'w') p.isUpperCase() else p.isLowerCase()
+                              if (ok) arrow else null
+                          } else null
+
                           mainHandler.post {
-                              arrowView?.update(board, arrow, asBlack)
+                              arrowView?.update(board, validArrow, scan?.grid, asBlack)
                               arrowView?.visibility = View.VISIBLE
                               moveBadge?.text = when {
-                                  best != null -> "${best.substring(0, 2)}→${best.substring(2, 4)}"
-                                  fen == null -> "CNN?"
+                                  validArrow != null -> "${validArrow.uci.substring(0, 2)}→${validArrow.uci.substring(2, 4)}"
+                                  scan == null -> "CNN?"
                                   else -> "SF?"
                               }
                           }
                       } finally {
                           scanning = false
                       }
-                  }, 110L)
+                  }, 130L)
               }
 
               override fun onDestroy() {
@@ -1026,7 +1055,7 @@ jobs:
                   synchronized(frameLock) { cachedFrame?.recycle(); cachedFrame = null }
                   runCatching { arrowView?.let { wm.removeView(it) } }
                   runCatching { menuView?.let { wm.removeView(it) } }
-                  analyzer.close()
+                  scanner.close()
                   engine.stop()
               }
           }
@@ -1076,10 +1105,10 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  val a = BoardAnalyzer(this)
-                  val cnnOk = a.isModelReady()
-                  a.close()
-                  status.text = "Stockfish: ${if (StockfishEngine(this).isAvailable()) "OK" else "НЕТ"}\nНейросеть (CNN): ${if (cnnOk) "OK" else "НЕТ"}\nПоверх окон: ${if (Settings.canDrawOverlays(this)) "OK" else "НЕТ"}"
+                  val s = NeoBoardScanner(this)
+                  val cnnOk = s.isModelReady()
+                  s.close()
+                  status.text = "Stockfish: ${if (StockfishEngine(this).isAvailable()) "OK" else "НЕТ"}\nМодель Neo (RGB 48x48): ${if (cnnOk) "OK" else "НЕТ"}\nПоверх окон: ${if (Settings.canDrawOverlays(this)) "OK" else "НЕТ"}"
               }
           }
           EOF
@@ -1090,5 +1119,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ChessOverlay-APK
+          name: ChessOverlay-Neo-APK
           path: app/build/outputs/apk/debug/app-debug.apk
