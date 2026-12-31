@@ -26,10 +26,8 @@ jobs:
           mkdir -p app/src/main/assets/pieces
           mkdir -p app/src/main/jniLibs/arm64-v8a
 
-          # Переносим PNG-фигуры из корня репозитория
           cp *.png app/src/main/assets/pieces/ 2>/dev/null || true
 
-          # Переносим Stockfish из корня репозитория
           if [ -f "libstockfish.so" ]; then
             cp libstockfish.so app/src/main/jniLibs/arm64-v8a/libstockfish.so
           fi
@@ -56,6 +54,7 @@ jobs:
           cat << 'EOF' > gradle.properties
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
+          kotlin.code.style=official
           android.nonTransitiveRClass=true
           EOF
 
@@ -96,7 +95,6 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:allowBackup="false"
-                  android:extractNativeLibs="true"
                   android:label="Chess Overlay"
                   android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
@@ -129,7 +127,11 @@ jobs:
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
-          import android.os.*
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
           import android.provider.Settings
           import android.view.*
           import android.widget.*
@@ -144,7 +146,7 @@ jobs:
           data class MoveArrow(val fromCol: Int, val fromRow: Int, val toCol: Int, val toRow: Int, val uci: String)
 
           class StockfishEngine(private val context: Context) {
-              private var process: Process? = null
+              private var process: java.lang.Process? = null
               private var writer: BufferedWriter? = null
               private var reader: BufferedReader? = null
 
@@ -410,6 +412,9 @@ jobs:
                       val dm = resources.displayMetrics
                       thread = HandlerThread("cap").apply { start() }
                       handler = Handler(thread!!.looper)
+                      proj?.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() { stopSelf() }
+                      }, handler)
                       reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
                       vd = proj?.createVirtualDisplay("co-vd", dm.widthPixels, dm.heightPixels, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler)
                       attachOverlay()
@@ -436,28 +441,56 @@ jobs:
                       setBackgroundColor(Color.argb(220, 24, 24, 30))
                       setPadding(8, 6, 8, 6)
                   }
-                  bar.addView(Button(this).apply { text = "▶"; setOnClickListener { scan() } })
-                  bar.addView(Button(this).apply { text = "W"; setOnClickListener { asBlack = !asBlack; text = if (asBlack) "B" else "W"; scan() } })
-                  bar.addView(Button(this).apply { text = "✕"; setOnClickListener { stopSelf() } })
+                  val drag = TextView(this).apply {
+                      text = " ☰ "
+                      textSize = 18f
+                      setTextColor(Color.WHITE)
+                      setPadding(12, 8, 12, 8)
+                  }
+                  var dx = 0f; var dy = 0f
+                  drag.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = mp.x - ev.rawX; dy = mp.y - ev.rawY; true }
+                          MotionEvent.ACTION_MOVE -> {
+                              mp.x = (ev.rawX + dx).toInt(); mp.y = (ev.rawY + dy).toInt()
+                              runCatching { wm.updateViewLayout(menuView, mp) }; true
+                          }
+                          else -> false
+                      }
+                  }
+                  val btnSize = (44 * resources.displayMetrics.density).toInt()
+                  fun makeBtn(label: String, onClick: (Button) -> Unit) = Button(this).apply {
+                      text = label
+                      textSize = 13f
+                      setPadding(0, 0, 0, 0)
+                      layoutParams = LinearLayout.LayoutParams(btnSize, btnSize)
+                      setOnClickListener { onClick(this) }
+                  }
+                  bar.addView(drag)
+                  bar.addView(makeBtn("▶") { scan() })
+                  bar.addView(makeBtn("W") { b -> asBlack = !asBlack; b.text = if (asBlack) "B" else "W"; scan() })
+                  bar.addView(makeBtn("✕") { stopSelf() })
                   menuView = bar
                   wm.addView(menuView, mp)
               }
 
               private fun scan() {
                   handler?.post {
-                      val img = reader?.acquireLatestImage() ?: return@post
-                      try {
-                          val pl = img.planes[0]
-                          val bmp = Bitmap.createBitmap(pl.rowStride / pl.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-                          bmp.copyPixelsFromBuffer(pl.buffer)
-                          val scr = Bitmap.createBitmap(bmp, 0, 0, reader!!.width, reader!!.height)
-                          bmp.recycle()
-                          val board = analyzer.locateBoard(scr)
-                          val fen = analyzer.extractFen(scr, board, asBlack, if (asBlack) 'b' else 'w')
-                          scr.recycle()
-                          val best = engine.bestMove(fen, 250)
-                          arrowView?.update(board, best?.let { analyzer.uciToArrow(it) }, asBlack)
-                      } finally { img.close() }
+                      runCatching {
+                          val img = reader?.acquireLatestImage() ?: return@post
+                          try {
+                              val pl = img.planes[0]
+                              val bmp = Bitmap.createBitmap(pl.rowStride / pl.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+                              bmp.copyPixelsFromBuffer(pl.buffer)
+                              val scr = Bitmap.createBitmap(bmp, 0, 0, reader!!.width, reader!!.height)
+                              bmp.recycle()
+                              val board = analyzer.locateBoard(scr)
+                              val fen = analyzer.extractFen(scr, board, asBlack, if (asBlack) 'b' else 'w')
+                              scr.recycle()
+                              val best = engine.bestMove(fen, 250)
+                              arrowView?.update(board, best?.let { analyzer.uciToArrow(it) }, asBlack)
+                          } finally { img.close() }
+                      }
                   }
               }
 
