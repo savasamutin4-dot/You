@@ -16,21 +16,314 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Generate Android project & move assets
+      - name: Install Python ML deps & rsvg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin
+          pip install -q --no-cache-dir numpy pillow onnx onnxruntime
+          pip install -q --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Train 2D piece silhouette CNN (ONNX)
+        run: |
+          mkdir -p app/src/main/assets
+          cat << 'EOF' > train_model.py
+          import concurrent.futures
+          import io
+          import os
+          import random
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          import numpy as np
+          import onnxruntime as ort
+          import torch
+          import torch.nn as nn
+          from PIL import Image, ImageDraw, ImageFilter
+
+          CLASSES = ["1", "P", "N", "B", "R", "Q", "K", "p", "n", "b", "r", "q", "k"]
+          PIECE_KEYS = ["wp", "wn", "wb", "wr", "wq", "wk", "bp", "bn", "bb", "br", "bq", "bk"]
+          KEY_TO_IDX = {k: i + 1 for i, k in enumerate(PIECE_KEYS)}
+          LICHESS_MAP = {
+              "wp": "wP", "wn": "wN", "wb": "wB", "wr": "wR", "wq": "wQ", "wk": "wK",
+              "bp": "bP", "bn": "bN", "bb": "bB", "br": "bR", "bq": "bQ", "bk": "bK",
+          }
+
+          CHESSCOM_THEMES = [
+              "neo", "classic", "wood", "tournament", "bases",
+              "icy_sea", "newspaper", "glass", "alpha", "modern", "metal", "dash"
+          ]
+          LICHESS_THEMES = [
+              "cburnett", "merida", "staunty", "maestro", "cardinal", "california", "tatiana"
+          ]
+
+          BOARD_COLORS = [
+              ((235, 236, 208), (119, 149, 86)),   # Chess.com Green
+              ((246, 246, 105), (186, 202, 68)),   # Chess.com Move highlight
+              ((240, 217, 181), (181, 136, 99)),   # Brown / Lichess
+              ((222, 227, 230), (140, 162, 173)),  # Blue / Icy
+              ((234, 233, 210), (75, 115, 153)),   # Tournament blue
+              ((240, 241, 240), (196, 216, 228)),  # Light gray-blue
+              ((214, 214, 214), (115, 115, 115)),  # Monochrome
+              ((236, 218, 185), (174, 138, 104)),  # Wood
+              ((225, 225, 240), (132, 118, 186)),  # Purple
+          ]
+
+          HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"}
+
+          def fetch_bytes(url: str) -> bytes | None:
+              try:
+                  req = urllib.request.Request(url, headers=HEADERS)
+                  with urllib.request.urlopen(req, timeout=12) as resp:
+                      if resp.status == 200:
+                          return resp.read()
+              except Exception:
+                  return None
+              return None
+
+          def load_chesscom_set(theme: str):
+              imgs = {}
+              for k in PIECE_KEYS:
+                  url = f"https://images.chesscomfiles.com/chess-themes/pieces/{theme}/150/{k}.png"
+                  data = fetch_bytes(url)
+                  if not data:
+                      return None
+                  try:
+                      imgs[k] = Image.open(io.BytesIO(data)).convert("RGBA").resize((64, 64), Image.BILINEAR)
+                  except Exception:
+                      return None
+              return (f"chesscom_{theme}", imgs)
+
+          def load_lichess_set(theme: str):
+              imgs = {}
+              for k in PIECE_KEYS:
+                  svg_name = LICHESS_MAP[k]
+                  url = f"https://raw.githubusercontent.com/lichess-org/lila/master/public/piece/{theme}/{svg_name}.svg"
+                  data = fetch_bytes(url)
+                  if not data:
+                      return None
+                  try:
+                      proc = subprocess.run(
+                          ["rsvg-convert", "-w", "64", "-h", "64", "-f", "png"],
+                          input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+                      )
+                      if proc.returncode != 0 or not proc.stdout:
+                          return None
+                      imgs[k] = Image.open(io.BytesIO(proc.stdout)).convert("RGBA")
+                  except Exception:
+                      return None
+              return (f"lichess_{theme}", imgs)
+
+          def load_local_set():
+              imgs = {}
+              for k in PIECE_KEYS:
+                  p = Path(f"{k}.png")
+                  if not p.exists():
+                      return None
+                  try:
+                      imgs[k] = Image.open(p).convert("RGBA").resize((64, 64), Image.BILINEAR)
+                  except Exception:
+                      return None
+              return ("local_repo", imgs)
+
+          piece_sets = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+              futs = [ex.submit(load_chesscom_set, t) for t in CHESSCOM_THEMES]
+              futs += [ex.submit(load_lichess_set, t) for t in LICHESS_THEMES]
+              for f in concurrent.futures.as_completed(futs):
+                  res = f.result()
+                  if res is not None:
+                      piece_sets.append(res)
+
+          local = load_local_set()
+          if local is not None:
+              piece_sets.append(local)
+
+          print(f"Loaded {len(piece_sets)} piece sets:", [name for name, _ in piece_sets])
+          assert len(piece_sets) >= 1, "No piece sets could be downloaded or loaded!"
+
+          def random_square_bg():
+              if random.random() < 0.8:
+                  pair = random.choice(BOARD_COLORS)
+                  base = pair[random.randint(0, 1)]
+              else:
+                  v = random.randint(65, 245)
+                  base = (
+                      max(0, min(255, v + random.randint(-35, 35))),
+                      max(0, min(255, v + random.randint(-35, 35))),
+                      max(0, min(255, v + random.randint(-35, 35))),
+                  )
+              img = Image.new("RGBA", (64, 64), base + (255,))
+              draw = ImageDraw.Draw(img, "RGBA")
+              if random.random() < 0.14:
+                  ch = random.choice("12345678abcdefgh")
+                  col = (40, 40, 40, 180) if sum(base) > 380 else (235, 235, 235, 180)
+                  if ch.isdigit():
+                      draw.text((2, 1), ch, fill=col)
+                  else:
+                      draw.text((53, 51), ch, fill=col)
+              return img
+
+          def to_gray32(img: Image.Image) -> np.ndarray:
+              if random.random() < 0.25:
+                  img = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0.3, 0.8)))
+              rgb = img.convert("RGB").resize((32, 32), Image.BILINEAR)
+              arr = np.asarray(rgb, dtype=np.float32)
+              gray = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
+              gain = random.uniform(0.86, 1.14)
+              bias = random.uniform(-0.06, 0.06)
+              gray = np.clip(gray * gain + bias, 0.0, 1.0)
+              if random.random() < 0.3:
+                  gray = np.clip(gray + np.random.normal(0, 0.015, gray.shape).astype(np.float32), 0.0, 1.0)
+              return gray
+
+          X_list, y_list = [], []
+
+          # Empty tiles (clean, legal move dots, capture rings, coordinates)
+          for _ in range(3200):
+              bg = random_square_bg()
+              draw = ImageDraw.Draw(bg, "RGBA")
+              r = random.random()
+              if r < 0.20:
+                  rad = random.randint(8, 12)
+                  draw.ellipse((32 - rad, 32 - rad, 32 + rad, 32 + rad), fill=(0, 0, 0, random.randint(25, 65)))
+              elif r < 0.28:
+                  draw.ellipse((4, 4, 60, 60), outline=(0, 0, 0, random.randint(35, 75)), width=random.randint(3, 5))
+              X_list.append(to_gray32(bg))
+              y_list.append(0)
+
+          # Piece tiles across all downloaded themes
+          samples_per_set_piece = max(45, min(140, 1200 // len(piece_sets)))
+          for _, imgs in piece_sets:
+              for k in PIECE_KEYS:
+                  cls_idx = KEY_TO_IDX[k]
+                  base_piece = imgs[k]
+                  for _ in range(samples_per_set_piece):
+                      bg = random_square_bg()
+                      if k in ("wk", "bk") and random.random() < 0.15:
+                          d = ImageDraw.Draw(bg, "RGBA")
+                          d.ellipse((6, 6, 58, 58), fill=(230, 35, 35, 110))
+                      scale = random.uniform(0.84, 1.05)
+                      sz = max(44, int(round(64 * scale)))
+                      p_img = base_piece.resize((sz, sz), Image.BILINEAR)
+                      ox = (64 - sz) // 2 + random.randint(-3, 3)
+                      oy = (64 - sz) // 2 + random.randint(-3, 3)
+                      bg.alpha_composite(p_img, (ox, oy))
+                      if random.random() < 0.08:
+                          d = ImageDraw.Draw(bg, "RGBA")
+                          d.ellipse((3, 3, 61, 61), outline=(0, 0, 0, 55), width=4)
+                      X_list.append(to_gray32(bg))
+                      y_list.append(cls_idx)
+
+          X = np.stack(X_list)[:, None, :, :].astype(np.float32)
+          y = np.array(y_list, dtype=np.int64)
+          perm = np.random.permutation(len(y))
+          X, y = X[perm], y[perm]
+
+          split = int(len(y) * 0.9)
+          X_tr, y_tr = torch.from_numpy(X[:split]), torch.from_numpy(y[:split])
+          X_va, y_va = torch.from_numpy(X[split:]), torch.from_numpy(y[split:])
+          print(f"Dataset ready: train={len(y_tr)}, val={len(y_va)}")
+
+          class TileCNN(nn.Module):
+              def __init__(self):
+                  super().__init__()
+                  self.net = nn.Sequential(
+                      nn.Conv2d(1, 24, 3, padding=1),
+                      nn.BatchNorm2d(24),
+                      nn.ReLU(inplace=True),
+                      nn.MaxPool2d(2),
+                      nn.Conv2d(24, 48, 3, padding=1),
+                      nn.BatchNorm2d(48),
+                      nn.ReLU(inplace=True),
+                      nn.MaxPool2d(2),
+                      nn.Conv2d(48, 64, 3, padding=1),
+                      nn.BatchNorm2d(64),
+                      nn.ReLU(inplace=True),
+                      nn.MaxPool2d(2),
+                      nn.Conv2d(64, 32, 1),
+                      nn.BatchNorm2d(32),
+                      nn.ReLU(inplace=True),
+                      nn.Flatten(),
+                      nn.Dropout(0.15),
+                      nn.Linear(32 * 4 * 4, 64),
+                      nn.ReLU(inplace=True),
+                      nn.Linear(64, 13),
+                  )
+
+              def forward(self, x):
+                  return self.net(x)
+
+          torch.set_num_threads(os.cpu_count() or 4)
+          model = TileCNN()
+          opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=1e-4)
+          epochs = 22
+          sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+          loss_fn = nn.CrossEntropyLoss()
+          bs = 128
+
+          for ep in range(epochs):
+              model.train()
+              idx = torch.randperm(len(y_tr))
+              for i in range(0, len(y_tr), bs):
+                  b = idx[i:i + bs]
+                  opt.zero_grad()
+                  loss = loss_fn(model(X_tr[b]), y_tr[b])
+                  loss.backward()
+                  opt.step()
+              sched.step()
+
+          model.eval()
+          with torch.no_grad():
+              preds = model(X_va).argmax(dim=1)
+              acc = (preds == y_va).float().mean().item() * 100.0
+          print(f"Validation accuracy: {acc:.2f}%")
+          assert acc > 92.0, f"Validation accuracy too low: {acc:.2f}%"
+
+          out_path = "app/src/main/assets/chess_cnn.onnx"
+          dummy = torch.zeros(64, 1, 32, 32, dtype=torch.float32)
+          try:
+              torch.onnx.export(
+                  model, dummy, out_path,
+                  input_names=["input"], output_names=["logits"],
+                  opset_version=13, dynamo=False
+              )
+          except TypeError:
+              torch.onnx.export(
+                  model, dummy, out_path,
+                  input_names=["input"], output_names=["logits"],
+                  opset_version=13
+              )
+
+          sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
+          out = sess.run(["logits"], {"input": np.zeros((64, 1, 32, 32), dtype=np.float32)})[0]
+          assert out.shape == (64, 13), f"Unexpected ONNX output shape: {out.shape}"
+          print("ONNX verified:", out_path, "size:", os.path.getsize(out_path), "bytes")
+          EOF
+          python3 train_model.py
+
+      - name: Generate Android project & engine
         run: |
           mkdir -p app/src/main/java/com/chessassist
-          mkdir -p app/src/main/assets/pieces
           mkdir -p app/src/main/jniLibs/arm64-v8a
-
-          cp *.png app/src/main/assets/pieces/ 2>/dev/null || true
 
           if [ -f "libstockfish.so" ]; then
             cp libstockfish.so app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          else
+            curl -fL -o sf.tar.gz https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-arm64-universal.tar.gz
+            mkdir -p sf_tmp && tar -xzf sf.tar.gz -C sf_tmp
+            SF_BIN=$(find sf_tmp -type f -exec sh -c 'file "$1" | grep -q "ELF" && echo "$1"' _ {} \; | head -n 1)
+            cp "$SF_BIN" app/src/main/jniLibs/arm64-v8a/libstockfish.so
           fi
+          test -s app/src/main/jniLibs/arm64-v8a/libstockfish.so
 
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -70,8 +363,9 @@ jobs:
                   applicationId = "com.chessassist"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
+                  ndk { abiFilters += listOf("arm64-v8a") }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -83,6 +377,7 @@ jobs:
           dependencies {
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
           }
           EOF
 
@@ -114,6 +409,9 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/chessassist/App.kt
           package com.chessassist
 
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
           import android.Manifest
           import android.app.*
           import android.content.Context
@@ -132,6 +430,7 @@ jobs:
           import android.os.Handler
           import android.os.HandlerThread
           import android.os.IBinder
+          import android.os.Looper
           import android.provider.Settings
           import android.view.*
           import android.widget.*
@@ -139,10 +438,10 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.content.ContextCompat
           import java.io.*
+          import java.nio.FloatBuffer
           import java.util.concurrent.atomic.AtomicReference
           import kotlin.math.*
 
-          data class PieceTemplate(val name: String, val luma: FloatArray, val mask: BooleanArray, val mean: Float, val denom: Float)
           data class MoveArrow(val fromCol: Int, val fromRow: Int, val toCol: Int, val toRow: Int, val uci: String)
 
           class StockfishEngine(private val context: Context) {
@@ -164,18 +463,19 @@ jobs:
                       reader = BufferedReader(InputStreamReader(p.inputStream))
                       send("uci"); waitFor("uciok", 3000L)
                       send("setoption name Threads value 2")
+                      send("setoption name Hash value 32")
                       send("isready"); waitFor("readyok", 3000L)
                       true
                   } catch (_: Exception) { stop(); false }
               }
 
-              @Synchronized fun bestMove(fen: String, ms: Int = 250): String? {
+              @Synchronized fun bestMove(fen: String, ms: Int = 300): String? {
                   if (process?.isAlive != true && !start()) return null
                   return try {
                       send("ucinewgame")
                       send("position fen $fen")
                       send("go movetime $ms")
-                      waitFor("bestmove", 5000L).asReversed().firstOrNull { it.startsWith("bestmove ") }
+                      waitFor("bestmove", 6000L).asReversed().firstOrNull { it.startsWith("bestmove ") }
                           ?.removePrefix("bestmove ")?.trim()?.split(" ")?.firstOrNull()
                           ?.takeIf { it.isNotEmpty() && it != "(none)" }
                   } catch (_: Exception) { null }
@@ -206,126 +506,283 @@ jobs:
           }
 
           class BoardAnalyzer(context: Context) {
-              private val size = 32
-              private val templates = mutableListOf<PieceTemplate>()
+              companion object {
+                  private val CLASSES = charArrayOf('1', 'P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k')
+              }
+
+              private val ortEnv: OrtEnvironment = OrtEnvironment.getEnvironment()
+              private var ortSession: OrtSession? = null
 
               init {
-                  val names = listOf("bk","bq","br","bb","bn","bp","wk","wq","wr","wb","wn","wp")
-                  for (name in names) {
-                      runCatching {
-                          context.assets.open("pieces/$name.png").use { s ->
-                              val raw = BitmapFactory.decodeStream(s) ?: return@use
-                              val scaled = Bitmap.createScaledBitmap(raw, size, size, true)
-                              val px = IntArray(size * size)
-                              scaled.getPixels(px, 0, size, 0, 0, size, size)
-                              val luma = FloatArray(size * size)
-                              val mask = BooleanArray(size * size)
-                              var sum = 0f; var cnt = 0
-                              for (i in px.indices) {
-                                  if (Color.alpha(px[i]) > 110) {
-                                      val y = 0.299f * Color.red(px[i]) + 0.587f * Color.green(px[i]) + 0.114f * Color.blue(px[i])
-                                      luma[i] = y; mask[i] = true; sum += y; cnt++
-                                  }
-                              }
-                              if (cnt > 20) {
-                                  val mean = sum / cnt
-                                  var sq = 0f
-                                  for (i in px.indices) if (mask[i]) { val d = luma[i] - mean; sq += d * d }
-                                  val denom = sqrt(sq.toDouble()).toFloat()
-                                  if (denom > 1f) templates.add(PieceTemplate(name, luma, mask, mean, denom))
-                              }
-                          }
-                      }
+                  runCatching {
+                      val bytes = context.assets.open("chess_cnn.onnx").use { it.readBytes() }
+                      val opts = OrtSession.SessionOptions()
+                      opts.setIntraOpNumThreads(2)
+                      ortSession = ortEnv.createSession(bytes, opts)
+                      opts.close()
                   }
               }
 
-              fun count() = templates.size
+              fun isModelReady(): Boolean = ortSession != null
+
+              fun close() {
+                  runCatching { ortSession?.close() }
+                  ortSession = null
+              }
 
               fun locateBoard(frame: Bitmap): Rect {
-                  val w = frame.width; val h = frame.height
-                  val side = minOf(w, h)
-                  val cell = side / 8
-                  val step = maxOf(4, cell / 10)
-                  var bestTop = (h - side) / 2
-                  var bestScore = -1.0
-                  var top = (h * 0.08f).toInt()
-                  val endTop = minOf((h - side).coerceAtLeast(0), (h * 0.45f).toInt())
-                  while (top <= endTop) {
-                      var score = 0.0
-                      for (r in 0 until 8) {
-                          val y = top + r * cell + (cell * 0.12f).toInt()
-                          if (y >= h) continue
-                          var prev = -1.0
+                  val w = frame.width
+                  val h = frame.height
+                  val pixels = IntArray(w * h)
+                  frame.getPixels(pixels, 0, w, 0, 0, w, h)
+                  val gray = FloatArray(w * h)
+                  for (i in pixels.indices) {
+                      val px = pixels[i]
+                      gray[i] = 0.299f * ((px shr 16) and 0xFF) + 0.587f * ((px shr 8) and 0xFF) + 0.114f * (px and 0xFF)
+                  }
+
+                  fun luma(x: Int, y: Int): Float {
+                      val cx = x.coerceIn(0, w - 1)
+                      val cy = y.coerceIn(0, h - 1)
+                      return gray[cy * w + cx]
+                  }
+
+                  fun rowAlt(left: Int, cell: Float, y: Int): Double {
+                      if (y < 2 || y >= h - 2) return 0.0
+                      var sum = 0.0
+                      val off = maxOf(3, (cell * 0.06f).toInt())
+                      for (c in 1 until 8) {
+                          val xLine = (left + c * cell).roundToInt()
+                          val diff = luma(xLine + off, y) - luma(xLine - off, y)
+                          sum += if (c % 2 == 0) diff else -diff
+                      }
+                      return abs(sum) / 7.0
+                  }
+
+                  fun scoreCandidate(left: Int, top: Int, side: Int): Double {
+                      val cell = side / 8f
+                      val off = maxOf(3, (cell * 0.06f).toInt())
+
+                      // 1. Sharpness of the 7 internal horizontal rank borders (alternating parity)
+                      var hEdgeSum = 0.0
+                      for (k in 1 until 8) {
+                          val yLine = (top + k * cell).roundToInt()
                           for (c in 0 until 8) {
-                              val x = (c * cell + (cell * 0.12f).toInt()).coerceIn(0, w - 1)
-                              val p = frame.getPixel(x, y)
-                              val l = 0.299 * Color.red(p) + 0.587 * Color.green(p) + 0.114 * Color.blue(p)
-                              if (prev >= 0) score += abs(l - prev)
-                              prev = l
+                              val x1 = (left + (c + 0.12f) * cell).roundToInt()
+                              val x2 = (left + (c + 0.88f) * cell).roundToInt()
+                              val d1 = luma(x1, yLine + off) - luma(x1, yLine - off)
+                              val d2 = luma(x2, yLine + off) - luma(x2, yLine - off)
+                              val d = (d1 + d2) * 0.5
+                              val parity = if ((k + c) % 2 == 0) 1.0 else -1.0
+                              hEdgeSum += d * parity
                           }
                       }
-                      if (score > bestScore) { bestScore = score; bestTop = top }
-                      top += step
+                      val edgeScore = abs(hEdgeSum) / 56.0
+
+                      // 2. Vertical checkerboard alternation inside each of the 8 rows
+                      var rowSum = 0.0
+                      var firstRow = 0.0
+                      var lastRow = 0.0
+                      for (r in 0 until 8) {
+                          val yTop = (top + (r + 0.14f) * cell).roundToInt()
+                          val yBot = (top + (r + 0.86f) * cell).roundToInt()
+                          val v = 0.5 * (rowAlt(left, cell, yTop) + rowAlt(left, cell, yBot))
+                          rowSum += v
+                          if (r == 0) firstRow = v
+                          if (r == 7) lastRow = v
+                      }
+                      val meanRow = rowSum / 8.0
+
+                      // 3. Penalize if a row outside the box still looks like checkerboard (prevents 1-row shift)
+                      val aboveOut = rowAlt(left, cell, (top - 0.35f * cell).roundToInt())
+                      val belowOut = rowAlt(left, cell, (top + side + 0.35f * cell).roundToInt())
+
+                      return edgeScore * 1.8 + meanRow * 1.0 + minOf(firstRow, lastRow) * 1.5 - 0.65 * (aboveOut + belowOut)
                   }
-                  val left = (w - side) / 2
-                  return Rect(left, bestTop, left + side, bestTop + side)
+
+                  val margins = listOf(0, (w * 0.015f).toInt(), (w * 0.03f).toInt())
+                  var bestRect = Rect(0, (h - w) / 2, w, (h + w) / 2)
+                  var bestScore = -1e9
+
+                  for (margin in margins) {
+                      val side = minOf(w - margin * 2, h)
+                      if (side < 200) continue
+                      val left = (w - side) / 2
+                      val minTop = (h * 0.05f).toInt()
+                      val maxTop = (h - side - (h * 0.04f).toInt()).coerceAtLeast(minTop)
+
+                      var coarseBestTop = minTop
+                      var coarseBestScore = -1e9
+                      var t = minTop
+                      while (t <= maxTop) {
+                          val s = scoreCandidate(left, t, side)
+                          if (s > coarseBestScore) {
+                              coarseBestScore = s
+                              coarseBestTop = t
+                          }
+                          t += 4
+                      }
+
+                      val refineStart = (coarseBestTop - 8).coerceAtLeast(minTop)
+                      val refineEnd = (coarseBestTop + 8).coerceAtMost(maxTop)
+                      for (rt in refineStart..refineEnd) {
+                          val s = scoreCandidate(left, rt, side)
+                          if (s > bestScore) {
+                              bestScore = s
+                              bestRect = Rect(left, rt, left + side, rt + side)
+                          }
+                      }
+                  }
+                  return bestRect
               }
 
-              fun extractFen(frame: Bitmap, rect: Rect, asBlack: Boolean, turn: Char): String {
-                  val cwF = rect.width() / 8f; val chF = rect.height() / 8f
-                  val grid = Array(8) { arrayOfNulls<String>(8) }
-                  val px = IntArray(size * size); val luma = FloatArray(size * size)
-                  for (r in 0 until 8) for (c in 0 until 8) {
-                      val x0 = (rect.left + c * cwF).toInt().coerceIn(0, frame.width - 1)
-                      val y0 = (rect.top + r * chF).toInt().coerceIn(0, frame.height - 1)
-                      val cw = cwF.toInt().coerceAtLeast(1).coerceAtMost(frame.width - x0)
-                      val ch = chF.toInt().coerceAtLeast(1).coerceAtMost(frame.height - y0)
-                      val crop = Bitmap.createBitmap(frame, x0, y0, cw, ch)
-                      val sc = Bitmap.createScaledBitmap(crop, size, size, true)
-                      sc.getPixels(px, 0, size, 0, 0, size, size)
-                      crop.recycle(); sc.recycle()
-                      var sumAll = 0f
-                      for (i in px.indices) {
-                          val y = 0.299f * Color.red(px[i]) + 0.587f * Color.green(px[i]) + 0.114f * Color.blue(px[i])
-                          luma[i] = y; sumAll += y
-                      }
-                      val meanAll = sumAll / px.size
-                      var v = 0f
-                      for (i in px.indices) { val d = luma[i] - meanAll; v += d * d }
-                      if (sqrt((v / px.size).toDouble()) < 14.0) continue
-                      var best: String? = null; var bestCorr = 0.42f
-                      for (t in templates) {
-                          var sC = 0f; var n = 0
-                          for (i in px.indices) if (t.mask[i]) { sC += luma[i]; n++ }
-                          if (n == 0) continue
-                          val mC = sC / n
-                          var num = 0f; var denC = 0f
-                          for (i in px.indices) if (t.mask[i]) {
-                              val dc = luma[i] - mC; val dt = t.luma[i] - t.mean
-                              num += dc * dt; denC += dc * dc
-                          }
-                          val den = sqrt(denC.toDouble()).toFloat() * t.denom
-                          if (den > 1f) {
-                              val corr = num / den
-                              if (corr > bestCorr) { bestCorr = corr; best = t.name }
-                          }
-                      }
-                      grid[if (asBlack) 7 - r else r][if (asBlack) 7 - c else c] = best
-                  }
-                  val sb = StringBuilder()
+              fun extractFen(frame: Bitmap, rect: Rect, asBlack: Boolean, turn: Char): String? {
+                  val session = ortSession ?: return null
+                  val cwF = rect.width() / 8f
+                  val chF = rect.height() / 8f
+                  val inputBuf = FloatArray(64 * 32 * 32)
+                  val tilePx = IntArray(32 * 32)
+
                   for (r in 0 until 8) {
-                      var empty = 0
                       for (c in 0 until 8) {
-                          val p = grid[r][c]
-                          if (p == null) empty++ else {
+                          val x0 = (rect.left + c * cwF).roundToInt().coerceIn(0, frame.width - 1)
+                          val y0 = (rect.top + r * chF).roundToInt().coerceIn(0, frame.height - 1)
+                          val cw = cwF.roundToInt().coerceAtLeast(1).coerceAtMost(frame.width - x0)
+                          val ch = chF.roundToInt().coerceAtLeast(1).coerceAtMost(frame.height - y0)
+
+                          val crop = Bitmap.createBitmap(frame, x0, y0, cw, ch)
+                          val scaled = Bitmap.createScaledBitmap(crop, 32, 32, true)
+                          scaled.getPixels(tilePx, 0, 32, 0, 0, 32, 32)
+                          crop.recycle()
+                          scaled.recycle()
+
+                          val base = (r * 8 + c) * 1024
+                          for (i in 0 until 1024) {
+                              val px = tilePx[i]
+                              val y = 0.299f * ((px shr 16) and 0xFF) +
+                                  0.587f * ((px shr 8) and 0xFF) +
+                                  0.114f * (px and 0xFF)
+                              inputBuf[base + i] = y / 255.0f
+                          }
+                      }
+                  }
+
+                  val logits: Array<FloatArray> = try {
+                      OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(inputBuf), longArrayOf(64L, 1L, 32L, 32L)).use { tensor ->
+                          session.run(mapOf("input" to tensor)).use { res ->
+                              @Suppress("UNCHECKED_CAST")
+                              res.get(0).value as Array<FloatArray>
+                          }
+                      }
+                  } catch (_: Exception) {
+                      return null
+                  }
+
+                  // Map screen coordinates -> standard FEN grid (rank 8 at index 0 .. rank 1 at index 7)
+                  val probs = Array(8) { Array(8) { FloatArray(13) } }
+                  val cls = Array(8) { IntArray(8) }
+
+                  for (r in 0 until 8) {
+                      for (c in 0 until 8) {
+                          val raw = logits[r * 8 + c]
+                          var maxL = raw[0]
+                          for (k in 1 until 13) if (raw[k] > maxL) maxL = raw[k]
+                          var sumE = 0.0
+                          val p = FloatArray(13)
+                          for (k in 0 until 13) {
+                              val e = exp((raw[k] - maxL).toDouble())
+                              p[k] = e.toFloat()
+                              sumE += e
+                          }
+                          var bestK = 0
+                          for (k in 0 until 13) {
+                              p[k] = (p[k] / sumE).toFloat()
+                              if (p[k] > p[bestK]) bestK = k
+                          }
+                          val rr = if (asBlack) 7 - r else r
+                          val cc = if (asBlack) 7 - c else c
+                          probs[rr][cc] = p
+                          cls[rr][cc] = bestK
+                      }
+                  }
+
+                  // No pawns on rank 8 (rr=0) or rank 1 (rr=7)
+                  for (rr in intArrayOf(0, 7)) {
+                      for (cc in 0 until 8) {
+                          if (cls[rr][cc] == 1 || cls[rr][cc] == 7) {
+                              var bestK = 0
+                              var bestP = -1f
+                              for (k in 0 until 13) {
+                                  if (k != 1 && k != 7 && probs[rr][cc][k] > bestP) {
+                                      bestP = probs[rr][cc][k]
+                                      bestK = k
+                                  }
+                              }
+                              cls[rr][cc] = bestK
+                          }
+                      }
+                  }
+
+                  // Enforce exactly one White King (6) and one Black King (12)
+                  fun enforceSingleKing(kingIdx: Int, otherKingIdx: Int) {
+                      val found = mutableListOf<Pair<Int, Int>>()
+                      for (rr in 0 until 8) for (cc in 0 until 8) if (cls[rr][cc] == kingIdx) found.add(rr to cc)
+                      if (found.isEmpty()) {
+                          var bestPos = 0 to 0
+                          var bestP = -1f
+                          for (rr in 0 until 8) for (cc in 0 until 8) {
+                              if (cls[rr][cc] == otherKingIdx) continue
+                              if (probs[rr][cc][kingIdx] > bestP) {
+                                  bestP = probs[rr][cc][kingIdx]
+                                  bestPos = rr to cc
+                              }
+                          }
+                          cls[bestPos.first][bestPos.second] = kingIdx
+                      } else if (found.size > 1) {
+                          val keep = found.maxBy { (rr, cc) -> probs[rr][cc][kingIdx] }
+                          for ((rr, cc) in found) {
+                              if (rr == keep.first && cc == keep.second) continue
+                              var bestK = 0
+                              var bestP = -1f
+                              for (k in 0 until 13) {
+                                  if (k == kingIdx || k == otherKingIdx) continue
+                                  if ((rr == 0 || rr == 7) && (k == 1 || k == 7)) continue
+                                  if (probs[rr][cc][k] > bestP) {
+                                      bestP = probs[rr][cc][k]
+                                      bestK = k
+                                  }
+                              }
+                              cls[rr][cc] = bestK
+                          }
+                      }
+                  }
+                  enforceSingleKing(6, 12)
+                  enforceSingleKing(12, 6)
+
+                  val sb = StringBuilder()
+                  for (rr in 0 until 8) {
+                      var empty = 0
+                      for (cc in 0 until 8) {
+                          val ch = CLASSES[cls[rr][cc]]
+                          if (ch == '1') {
+                              empty++
+                          } else {
                               if (empty > 0) { sb.append(empty); empty = 0 }
-                              sb.append(if (p[0] == 'w') p[1].uppercaseChar() else p[1].lowercaseChar())
+                              sb.append(ch)
                           }
                       }
                       if (empty > 0) sb.append(empty)
-                      if (r < 7) sb.append('/')
+                      if (rr < 7) sb.append('/')
                   }
-                  return "$sb $turn - - 0 1"
+
+                  val castling = buildString {
+                      if (CLASSES[cls[7][4]] == 'K' && CLASSES[cls[7][7]] == 'R') append('K')
+                      if (CLASSES[cls[7][4]] == 'K' && CLASSES[cls[7][0]] == 'R') append('Q')
+                      if (CLASSES[cls[0][4]] == 'k' && CLASSES[cls[0][7]] == 'r') append('k')
+                      if (CLASSES[cls[0][4]] == 'k' && CLASSES[cls[0][0]] == 'r') append('q')
+                  }.ifEmpty { "-" }
+
+                  return "$sb $turn $castling - 0 1"
               }
 
               fun uciToArrow(uci: String): MoveArrow? {
@@ -342,9 +799,19 @@ jobs:
               private val rectRef = AtomicReference<Rect?>(null)
               private val arrowRef = AtomicReference<MoveArrow?>(null)
               @Volatile var flipped = false
-              private val borderP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(180, 0, 230, 130); style = Paint.Style.STROKE; strokeWidth = 4f }
-              private val lineP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 255, 135, 0); style = Paint.Style.STROKE; strokeWidth = 14f; strokeCap = Paint.Cap.ROUND }
-              private val headP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(245, 255, 135, 0); style = Paint.Style.FILL }
+
+              private val borderP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(170, 0, 230, 130); style = Paint.Style.STROKE; strokeWidth = 4f
+              }
+              private val lineP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(235, 255, 135, 0); style = Paint.Style.STROKE; strokeWidth = 15f; strokeCap = Paint.Cap.ROUND
+              }
+              private val headP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(245, 255, 135, 0); style = Paint.Style.FILL
+              }
+              private val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(230, 0, 230, 130); style = Paint.Style.FILL
+              }
 
               fun update(r: Rect?, m: MoveArrow?, flip: Boolean) {
                   rectRef.set(r); arrowRef.set(m); flipped = flip; postInvalidateOnAnimation()
@@ -363,9 +830,12 @@ jobs:
                   val r2 = if (flipped) 7 - m.toRow else m.toRow
                   val x1 = r.left + (c1 + 0.5f) * cw; val y1 = r.top + (r1 + 0.5f) * ch
                   val x2 = r.left + (c2 + 0.5f) * cw; val y2 = r.top + (r2 + 0.5f) * ch
-                  canvas.drawLine(x1, y1, x2, y2, lineP)
                   val a = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
                   val len = cw * 0.42f
+                  val lx2 = (x2 - len * 0.65f * cos(a)).toFloat()
+                  val ly2 = (y2 - len * 0.65f * sin(a)).toFloat()
+                  canvas.drawCircle(x1, y1, cw * 0.14f, dotP)
+                  canvas.drawLine(x1, y1, lx2, ly2, lineP)
                   val path = Path().apply {
                       moveTo(x2, y2)
                       lineTo((x2 - len * cos(a - Math.PI / 6)).toFloat(), (y2 - len * sin(a - Math.PI / 6)).toFloat())
@@ -381,14 +851,19 @@ jobs:
               private lateinit var wm: WindowManager
               private lateinit var engine: StockfishEngine
               private lateinit var analyzer: BoardAnalyzer
+              private val mainHandler = Handler(Looper.getMainLooper())
               private var arrowView: OverlayArrowView? = null
               private var menuView: View? = null
+              private var moveBadge: TextView? = null
               private var proj: MediaProjection? = null
               private var vd: VirtualDisplay? = null
               private var reader: ImageReader? = null
               private var thread: HandlerThread? = null
               private var handler: Handler? = null
-              private var asBlack = false
+              private val frameLock = Any()
+              private var cachedFrame: Bitmap? = null
+              @Volatile private var asBlack = false
+              @Volatile private var scanning = false
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -415,10 +890,33 @@ jobs:
                       proj?.registerCallback(object : MediaProjection.Callback() {
                           override fun onStop() { stopSelf() }
                       }, handler)
-                      reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
-                      vd = proj?.createVirtualDisplay("co-vd", dm.widthPixels, dm.heightPixels, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler)
+                      reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2).apply {
+                          setOnImageAvailableListener({ rdr ->
+                              val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+                              try {
+                                  val pl = img.planes[0]
+                                  pl.buffer.rewind()
+                                  val paddedW = pl.rowStride / pl.pixelStride
+                                  val bmp = Bitmap.createBitmap(paddedW, img.height, Bitmap.Config.ARGB_8888)
+                                  bmp.copyPixelsFromBuffer(pl.buffer)
+                                  val clean = Bitmap.createBitmap(bmp, 0, 0, rdr.width, rdr.height)
+                                  bmp.recycle()
+                                  synchronized(frameLock) {
+                                      cachedFrame?.recycle()
+                                      cachedFrame = clean
+                                  }
+                              } catch (_: Exception) {
+                              } finally {
+                                  img.close()
+                              }
+                          }, handler)
+                      }
+                      vd = proj?.createVirtualDisplay(
+                          "co-vd", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler
+                      )
                       attachOverlay()
-                      engine.start()
+                      handler?.post { engine.start() }
                   }
                   return START_NOT_STICKY
               }
@@ -435,17 +933,18 @@ jobs:
                   val mp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, t,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 24; y = 140 }
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 120 }
                   val bar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
-                      setBackgroundColor(Color.argb(220, 24, 24, 30))
-                      setPadding(8, 6, 8, 6)
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(Color.argb(225, 22, 22, 28))
+                      setPadding(8, 6, 12, 6)
                   }
                   val drag = TextView(this).apply {
                       text = " ☰ "
                       textSize = 18f
                       setTextColor(Color.WHITE)
-                      setPadding(12, 8, 12, 8)
+                      setPadding(8, 8, 8, 8)
                   }
                   var dx = 0f; var dy = 0f
                   drag.setOnTouchListener { _, ev ->
@@ -458,7 +957,7 @@ jobs:
                           else -> false
                       }
                   }
-                  val btnSize = (44 * resources.displayMetrics.density).toInt()
+                  val btnSize = (42 * resources.displayMetrics.density).toInt()
                   fun makeBtn(label: String, onClick: (Button) -> Unit) = Button(this).apply {
                       text = label
                       textSize = 13f
@@ -466,39 +965,68 @@ jobs:
                       layoutParams = LinearLayout.LayoutParams(btnSize, btnSize)
                       setOnClickListener { onClick(this) }
                   }
+                  moveBadge = TextView(this).apply {
+                      text = "—"
+                      textSize = 13f
+                      setTextColor(Color.rgb(0, 235, 145))
+                      setPadding(10, 0, 6, 0)
+                  }
                   bar.addView(drag)
-                  bar.addView(makeBtn("▶") { scan() })
-                  bar.addView(makeBtn("W") { b -> asBlack = !asBlack; b.text = if (asBlack) "B" else "W"; scan() })
+                  bar.addView(makeBtn("▶") { triggerScan() })
+                  bar.addView(makeBtn("W") { b -> asBlack = !asBlack; b.text = if (asBlack) "B" else "W"; triggerScan() })
+                  bar.addView(moveBadge)
                   bar.addView(makeBtn("✕") { stopSelf() })
                   menuView = bar
                   wm.addView(menuView, mp)
               }
 
-              private fun scan() {
-                  handler?.post {
-                      runCatching {
-                          val img = reader?.acquireLatestImage() ?: return@post
-                          try {
-                              val pl = img.planes[0]
-                              val bmp = Bitmap.createBitmap(pl.rowStride / pl.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-                              bmp.copyPixelsFromBuffer(pl.buffer)
-                              val scr = Bitmap.createBitmap(bmp, 0, 0, reader!!.width, reader!!.height)
-                              bmp.recycle()
-                              val board = analyzer.locateBoard(scr)
-                              val fen = analyzer.extractFen(scr, board, asBlack, if (asBlack) 'b' else 'w')
-                              scr.recycle()
-                              val best = engine.bestMove(fen, 250)
-                              arrowView?.update(board, best?.let { analyzer.uciToArrow(it) }, asBlack)
-                          } finally { img.close() }
-                      }
+              private fun triggerScan() {
+                  if (scanning) return
+                  scanning = true
+                  mainHandler.post {
+                      arrowView?.visibility = View.INVISIBLE
+                      moveBadge?.text = "..."
                   }
+                  handler?.postDelayed({
+                      try {
+                          val frame: Bitmap? = synchronized(frameLock) {
+                              cachedFrame?.copy(Bitmap.Config.ARGB_8888, false)
+                          }
+                          if (frame == null) {
+                              mainHandler.post {
+                                  arrowView?.visibility = View.VISIBLE
+                                  moveBadge?.text = "кадр?"
+                              }
+                              return@postDelayed
+                          }
+                          val board = analyzer.locateBoard(frame)
+                          val fen = analyzer.extractFen(frame, board, asBlack, if (asBlack) 'b' else 'w')
+                          frame.recycle()
+
+                          val best = if (fen != null) engine.bestMove(fen, 300) else null
+                          val arrow = best?.let { analyzer.uciToArrow(it) }
+                          mainHandler.post {
+                              arrowView?.update(board, arrow, asBlack)
+                              arrowView?.visibility = View.VISIBLE
+                              moveBadge?.text = when {
+                                  best != null -> "${best.substring(0, 2)}→${best.substring(2, 4)}"
+                                  fen == null -> "CNN?"
+                                  else -> "SF?"
+                              }
+                          }
+                      } finally {
+                          scanning = false
+                      }
+                  }, 110L)
               }
 
               override fun onDestroy() {
                   super.onDestroy()
                   vd?.release(); reader?.close(); proj?.stop(); thread?.quitSafely()
+                  synchronized(frameLock) { cachedFrame?.recycle(); cachedFrame = null }
                   runCatching { arrowView?.let { wm.removeView(it) } }
                   runCatching { menuView?.let { wm.removeView(it) } }
+                  analyzer.close()
                   engine.stop()
               }
           }
@@ -548,7 +1076,10 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  status.text = "Stockfish: ${if (StockfishEngine(this).isAvailable()) "OK" else "НЕТ"}\nФигуры: ${BoardAnalyzer(this).count()} / 12\nПоверх окон: ${if (Settings.canDrawOverlays(this)) "OK" else "НЕТ"}"
+                  val a = BoardAnalyzer(this)
+                  val cnnOk = a.isModelReady()
+                  a.close()
+                  status.text = "Stockfish: ${if (StockfishEngine(this).isAvailable()) "OK" else "НЕТ"}\nНейросеть (CNN): ${if (cnnOk) "OK" else "НЕТ"}\nПоверх окон: ${if (Settings.canDrawOverlays(this)) "OK" else "НЕТ"}"
               }
           }
           EOF
